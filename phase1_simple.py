@@ -1,101 +1,114 @@
 """
-ECSE 211 Final Project - Phase 1 (mapping) test, without color sensors.
+ECSE 211 Final Project - Phase 1 (mapping), built from the lab code.
 
-Sensors: front touch sensor (a press = wall ahead) and a side ultrasonic.
+  Lab 1  ultrasonic       -> side wall check at each tile + bang-bang wall follow
+  Lab 2  grid lines       -> square_up_on_line: creep until each wheel's sensor
+                             sees the line, then fix heading and x or y
+  Lab 3  odometry          -> update_odometer
+  Lab 4  turns             -> execute_turn
 
-  1. From the origin, take the shortest path through tile centres to the
-     approach tile (the tile on the origin side of the s1-s2 edge) and face
-     the street. A bump on the way marks a box: back up and go around it.
-  2. Walk the street one tile at a time. It is one tile wide with no
-     branches, so at each tile centre:
-       sensor side wall, no bump  -> straight on
-       sensor side wall, bump     -> turn to the other side; bump again = dead end
-       sensor side open, bump     -> the street turns toward the sensor side
-       sensor side open, no bump  -> we left the street (exit)
-     While a box is beside the robot, the ultrasonic keeps it centred and
-     corrects its heading.
-  3. Retrace the tiles back to the origin and face +y.
-  4. Save street_map.json (the format final.py reads).
+Mapping, at each tile centre of the street (one tile wide, no branches):
+  ultrasonic side wall -> drive forward; bump -> try the other side; bump = dead end
+  ultrasonic side open -> turn around and check the other side:
+                          wall -> the street turns toward the open side
+                          open -> we left the street (exit tile)
+Then retrace the path home, face +y and save street_map.json.
 
-Usage:               python3 phase1_simple.py 1,3 1,2 2,-1 3,-1   (s1 s2 d1 d2)
-Test on a computer:  python3 sim_phase1.py
+Run:
+  python3 phase1_simple.py 1,3 1,2 2,-1 3,-1   full Phase 1 (s1 s2 d1 d2), start at origin facing +y
 
-Coordinates: origin = lower-left intersection. Tile (i, j) is the square whose
-lower-left corner is (i, j). Odometry in cm. Heading: 0 = +y, 90 = +x, clockwise.
+Tests (place the robot in the CENTRE of a tile, facing +y):
+  python3 phase1_simple.py sensors     print every sensor (check thresholds)
+  python3 phase1_simple.py turn 90     turn to a heading, print the result
+  python3 phase1_simple.py drive 2     drive 2 tiles forward (lines ON)
+  python3 phase1_simple.py nolines 2   drive 2 tiles forward (lines OFF) - compare!
+  python3 phase1_simple.py wall        read the side ultrasonic like the mapping does
+  python3 phase1_simple.py square      drive a 1-tile square, should end where it started
+
+Simulator: python3 sim_phase1.py
+
+Coordinates: tile (i, j) has its lower-left corner at intersection (i, j).
+Odometry in cm. Heading: 0 = +y, 90 = +x, increasing clockwise.
 """
 
 from utils.brick import (
-    Motor, EV3UltrasonicSensor, TouchSensor, reset_brick, wait_ready_sensors,
+    Motor, EV3ColorSensor, NXTColorSensor, EV3UltrasonicSensor, TouchSensor,
+    reset_brick, wait_ready_sensors
 )
-import heapq
-import itertools
+from collections import deque
 import json
 import math
 import re
 import sys
 import time
 
-# =============================================================================
-# ROBOT SETUP - measure these on your robot
-# =============================================================================
-LEFT_MOTOR_PORT, RIGHT_MOTOR_PORT = "A", "B"
-ULTRASONIC_PORT, TOUCH_PORT = 3, 4
-MOTOR_DIR = -1             # -1: motors mounted backwards (negative dps = forward)
-US_SIDE = -1               # side the ultrasonic faces: -1 = left, +1 = right
+# ---------------------------------------------------------------------------
+# Switches for debugging
+# ---------------------------------------------------------------------------
+DEBUG = True             # print every line squared and every bump
+USE_LINES = True         # Lab 2 grid-line correction
+USE_WALL_FOLLOW = True   # Lab 1 bang-bang along side walls
 
-# All offsets are from the axle centre (halfway between the wheels), in cm.
-RADIUS = 2.13              # wheel radius
-TRACK_WIDTH = 14.5         # middle of left tire to middle of right tire
-BUMPER_OFFSET = 14.0       # forward, to where the touch sensor clicks
-US_SIDE_OFFSET = 8.0       # sideways, to the face of the ultrasonic
-US_FORWARD_OFFSET = 0.0    # forward (+) or backward (-), to the ultrasonic
-
-# Speeds (wheel degrees per second)
-DRIVE_DPS = 100            # cruise
-STOP_DPS = 30              # slowest speed while braking for a stop
-PROBE_DPS = 30             # nudging forward to feel for a wall, re-centring
-BACKUP_DPS = 90            # reversing
-TURN_DPS = 280             # fastest turning speed
-TURN_BACKOFF = 2.0         # cm to back away when the front catches a box mid-turn
-
-# The map
+# ---------------------------------------------------------------------------
+# Constants - measure these on the robot
+# ---------------------------------------------------------------------------
+RADIUS = 2.13            # wheel radius (cm)
+TRACK_WIDTH = 14.5       # distance between the wheels (cm)
+MOTOR_DIR = -1           # motors mounted backwards: negative dps = forward
 TILE = 30.48
-MIN_TILE_X, MAX_TILE_X = -1, 7         # intersections x in [-1, 8]
-MIN_TILE_Y, MAX_TILE_Y = -1, 3         # intersections y in [-1, 4]
+
+COLOR_OFFSET = 3.0       # axle -> color sensors, forward (cm)
+BUMPER_OFFSET = 14.0     # axle -> front of the touch sensor (cm)
+US_SIDE = -1             # ultrasonic faces: -1 = left, +1 = right
+US_SIDE_OFFSET = 8.0     # axle -> ultrasonic face, sideways (cm)
+
+LEFT_THRESHOLD = 25      # EV3 left:  get_red()   below this = black (lab 2)
+RIGHT_THRESHOLD = 4      # NXT right: get_value() below this = black (lab 2)
+WALL_THRESHOLD = TILE - US_SIDE_OFFSET   # ~22 cm: closer than this = wall
+BAND_CENTER = TILE / 2 - US_SIDE_OFFSET  # ~7 cm to the wall when centred (lab 1)
+BAND_WIDTH = 1.5         # cm
+WALL_STEER = 4           # deg to aim away from / toward the wall
+
+DRIVE_DPS = 450          # cruise speed (~17 cm/s)
+SLOW_DPS = 80            # last 6 cm of a move
+CREEP_DPS = 150          # creeping onto a grid line (lab 2 used 60)
+APPROACH_MARGIN = 4.0    # cm before a line where we start creeping (lab 2: 6)
+HEADING_KP = 5.0         # dps of steering per degree of heading error
+TIME_LIMIT = 108         # s; stop mapping when time so far + trip home passes this
+
+MIN_X, MAX_X = -1, 7     # tiles on the map
+MIN_Y, MAX_Y = -1, 3
 MAP_FILE = "street_map.json"
 
-# From a tile centre a box beside the tile reads ~7 cm and an open side
-# reads more than ~38 cm: anything under ~22 cm is a box.
-WALL_THRESHOLD = TILE - US_SIDE_OFFSET
-
 DIRS = {0: (0, 1), 90: (1, 0), 180: (0, -1), 270: (-1, 0)}
-NAMES = {0: "+y", 90: "+x", 180: "-y", 270: "-x"}
 
-# Results of a move
-OK, BUMP, FAIL = "ok", "bump", "fail"
-FRONT = "front"    # reached the next tile and bumped the box in front of it
-
-# =============================================================================
+# ---------------------------------------------------------------------------
 # Hardware and state
-# =============================================================================
-leftmotor = Motor(LEFT_MOTOR_PORT)
-rightmotor = Motor(RIGHT_MOTOR_PORT)
-us_sensor = EV3UltrasonicSensor(ULTRASONIC_PORT)
-touch_sensor = TouchSensor(TOUCH_PORT)
+# ---------------------------------------------------------------------------
+leftmotor = Motor("A")
+rightmotor = Motor("B")
+left_color = EV3ColorSensor(1)       # EV3 on the left (lab 2)
+right_color = NXTColorSensor(2)      # NXT on the right (lab 2)
+us_sensor = EV3UltrasonicSensor(3)
+touch_sensor = TouchSensor(4)
 wait_ready_sensors()
 leftmotor.reset_encoder()
 rightmotor.reset_encoder()
 
-x, y, theta = 0.0, 0.0, 0.0       # odometry (cm, cm, deg)
-odo_dist = 0.0                    # total distance driven forward (cm)
-prev_left = prev_right = 0
-trail = []                        # tiles visited, in order (to retrace home)
-wall_run = []                     # (odo_dist, reading, theta) beside a straight wall
+START = time.time()
+x, y, theta = 0.0, 0.0, 0.0
+prev_left_encoder = prev_right_encoder = 0
+trail = []               # every tile we drove through (all known to be free)
 
 
-# =============================================================================
-# Small helpers
-# =============================================================================
+def log(message):
+    """Every print shows the time and where the robot thinks it is."""
+    print(f"[{time.time() - START:5.1f}s] x={x:6.1f} y={y:6.1f} th={theta:5.1f} | {message}")
+
+
+# ---------------------------------------------------------------------------
+# Motors and odometry (labs 3 and 4)
+# ---------------------------------------------------------------------------
 def set_wheels(left_dps, right_dps):
     leftmotor.set_dps(MOTOR_DIR * left_dps)
     rightmotor.set_dps(MOTOR_DIR * right_dps)
@@ -106,34 +119,76 @@ def stop_motors():
     rightmotor.set_dps(0)
 
 
-def clamp(value, low, high):
-    return max(low, min(high, value))
-
-
-def angle_diff(target, current):
-    """Signed difference target - current, in [-180, 180)."""
-    return (target - current + 180) % 360 - 180
-
-
-def nearest_axis(heading):
-    return round((heading % 360) / 90) % 4 * 90
-
-
 def update_odometer():
-    global x, y, theta, odo_dist, prev_left, prev_right
+    global x, y, theta, prev_left_encoder, prev_right_encoder
     left = MOTOR_DIR * leftmotor.get_encoder()
     right = MOTOR_DIR * rightmotor.get_encoder()
-    d_left = (left - prev_left) / 360 * 2 * math.pi * RADIUS
-    d_right = (right - prev_right) / 360 * 2 * math.pi * RADIUS
-    prev_left, prev_right = left, right
+    d_left = (left - prev_left_encoder) / 360 * 2 * math.pi * RADIUS
+    d_right = (right - prev_right_encoder) / 360 * 2 * math.pi * RADIUS
+    prev_left_encoder, prev_right_encoder = left, right
 
-    d_theta = (d_left - d_right) / TRACK_WIDTH       # clockwise positive
+    d_theta = (d_left - d_right) / TRACK_WIDTH
     d_dist = (d_left + d_right) / 2
     mid = math.radians(theta) + d_theta / 2
     x += d_dist * math.sin(mid)
     y += d_dist * math.cos(mid)
     theta = (theta + math.degrees(d_theta)) % 360
-    odo_dist += d_dist
+
+
+def get_shortest_angle(target_heading, current_heading):
+    return (target_heading - current_heading + 180) % 360 - 180
+
+
+def execute_turn(target_heading):
+    """Turn in place, slowing down near the target (lab 4)."""
+    target_heading %= 360
+    start = time.time()
+    update_odometer()
+    delta = get_shortest_angle(target_heading, theta)
+    while abs(delta) > 1.5 and time.time() - start < 6:
+        if bumped():                       # front caught a box: back off a bit
+            set_wheels(-100, -100)
+            time.sleep(0.3)
+            update_odometer()
+        speed = 280 if abs(delta) > 30 else 100 if abs(delta) > 10 else 40
+        if delta > 0:
+            set_wheels(speed, -speed)      # clockwise
+        else:
+            set_wheels(-speed, speed)
+        time.sleep(0.01)
+        update_odometer()
+        delta = get_shortest_angle(target_heading, theta)
+    stop_motors()
+    time.sleep(0.1)
+    update_odometer()
+
+
+# ---------------------------------------------------------------------------
+# Sensors
+# ---------------------------------------------------------------------------
+def first_value(v):
+    """Some sensors return a list: use the first number."""
+    if isinstance(v, (list, tuple)):
+        v = v[0] if v else None
+    return v
+
+
+def left_value():
+    return first_value(left_color.get_red())
+
+
+def right_value():
+    return first_value(right_color.get_value())
+
+
+def left_on_line():
+    v = left_value()
+    return v is not None and v < LEFT_THRESHOLD
+
+
+def right_on_line():
+    v = right_value()
+    return v is not None and v < RIGHT_THRESHOLD
 
 
 def bumped():
@@ -141,29 +196,194 @@ def bumped():
 
 
 def read_us():
-    """One ultrasonic reading in cm, or None."""
-    value = us_sensor.get_value()
-    return float(value) if value is not None and value > 0 else None
-
-
-def read_us_median(samples=7):
-    """
-    Median of a few ultrasonic readings. 255 means "no echo", which the
-    sensor sometimes reports by mistake, so it only counts if every reading
-    is 255.
-    """
+    """Median of 5 ultrasonic readings in cm (lab 1), 255 if no echo."""
     values = []
-    for _ in range(samples):
-        value = read_us()
-        if value is not None and value < 255:
+    for _ in range(5):
+        value = us_sensor.get_cm()
+        if value is not None and 0 < value < 255:
             values.append(value)
         time.sleep(0.03)
     return sorted(values)[len(values) // 2] if values else 255.0
 
 
-# =============================================================================
+# ---------------------------------------------------------------------------
+# Odometry correction
+# ---------------------------------------------------------------------------
+def snap_to_line(heading, offset):
+    """
+    A point `offset` cm ahead of the axle is on a grid line. Grid lines are
+    at multiples of TILE, so set x (or y) so that point sits on the nearest one.
+    """
+    global x, y
+    dx, dy = DIRS[heading]
+    sign = dx or dy
+    pos = x if dx else y
+    point = pos + sign * offset
+    line = round(point / TILE) * TILE
+    if abs(line - point) > 8:
+        log(f"  no grid line near {point:.1f} - not corrected")
+        return
+    if dx:
+        x = line - sign * offset
+    else:
+        y = line - sign * offset
+    if DEBUG:
+        log(f"  {'x' if dx else 'y'} corrected by {line - point:+.1f} cm (line at {line:.1f})")
+
+
+def square_up_on_line():
+    """
+    Lab 2: creep forward until BOTH sensors have seen the line; each wheel
+    stops on its own. Returns True if both found it.
+    """
+    set_wheels(CREEP_DPS, CREEP_DPS)
+    left_done = right_done = False
+    start = time.time()
+    first_seen = None
+    while not (left_done and right_done):
+        update_odometer()
+        if not left_done and left_on_line():
+            leftmotor.set_dps(0)
+            left_done = True
+        if not right_done and right_on_line():
+            rightmotor.set_dps(0)
+            right_done = True
+        if (left_done or right_done) and first_seen is None:
+            first_seen = time.time()
+        if first_seen and time.time() - first_seen > 2.0:
+            log(f"  only the {'LEFT' if left_done else 'RIGHT'} sensor saw the line")
+            break
+        if time.time() - start > 3.0 or bumped():
+            log("  no line found while creeping")
+            break
+        time.sleep(0.01)
+    stop_motors()
+    update_odometer()
+    return left_done and right_done
+
+
+def correct_on_line(heading):
+    """Square up on the line just ahead, then fix heading and x or y."""
+    global theta
+    if square_up_on_line():
+        if DEBUG:
+            log(f"  line: heading {theta:.1f} -> {heading}")
+        theta = float(heading)
+        snap_to_line(heading, COLOR_OFFSET)
+
+
+# ---------------------------------------------------------------------------
+# Driving
+# ---------------------------------------------------------------------------
+def wall_aim(heading):
+    """Lab 1 bang-bang: aim a few degrees away from / toward the side wall."""
+    distance = us_sensor.get_cm()
+    if not USE_WALL_FOLLOW or not distance or distance >= WALL_THRESHOLD:
+        return heading                               # no wall beside us
+    if distance < BAND_CENTER - BAND_WIDTH:
+        return heading - US_SIDE * WALL_STEER        # too close: steer away
+    if distance > BAND_CENTER + BAND_WIDTH:
+        return heading + US_SIDE * WALL_STEER        # too far: steer toward
+    return heading
+
+
+def drive_straight(target, heading, backward=False, lines=True):
+    """
+    Drive along `heading` (0/90/180/270) until x or y reaches `target`.
+    Squares up on every grid line it crosses. Returns False on a bump.
+    """
+    dx, dy = DIRS[heading]
+    use_x = dx != 0
+    sign = (dx or dy) * (-1 if backward else 1)      # +1: x or y increases
+    lines = lines and USE_LINES and not backward
+    last_line = None                                 # position of the last line we squared on
+    give_up = time.time() + 5 + abs(target - (x if use_x else y)) / 5
+    try:
+        while time.time() < give_up:
+            update_odometer()
+            pos = x if use_x else y
+            left = (target - pos) * sign             # cm still to go
+            if left <= 0:
+                return True
+
+            if not backward and bumped():
+                log("  BUMP")
+                stop_motors()
+                time.sleep(0.05)
+                update_odometer()
+                snap_to_line(heading, BUMPER_OFFSET)  # box faces are on grid lines
+                return False
+
+            # Grid line: sensors are `ahead` cm before the next line
+            if lines and (last_line is None or abs(pos - last_line) > 8):
+                ahead = (-(pos + sign * COLOR_OFFSET) * sign) % TILE
+                if (ahead < APPROACH_MARGIN and ahead < left) or left_on_line() or right_on_line():
+                    correct_on_line(heading)
+                    last_line = x if use_x else y
+                    continue
+
+            speed = DRIVE_DPS if left > 6 else SLOW_DPS
+            aim = heading if backward else wall_aim(heading)
+            steer = max(-50, min(50, HEADING_KP * get_shortest_angle(aim, theta)))
+            if backward:
+                speed = -speed
+            set_wheels(speed + steer, speed - steer)
+            time.sleep(0.01)
+        log("  move timed out")
+        return True
+    finally:
+        stop_motors()
+        time.sleep(0.05)
+        update_odometer()
+
+
+def go_leg(axis, target, lines=True):
+    """
+    Turn to face along `axis` and drive until x or y = `target`. On a bump,
+    back up to the centre of the tile we are on. Returns False on a bump.
+    """
+    here = x if axis == "x" else y
+    if abs(target - here) < 3:
+        return True                                  # not worth a turn
+    if axis == "x":
+        heading = 90 if target > here else 270
+    else:
+        heading = 0 if target > here else 180
+    execute_turn(heading)
+    start_tile = tile_at(x, y)
+    ok = drive_straight(target, heading, lines=lines)
+    if not ok:
+        cx, cy = tile_center(tile_at(x, y))
+        drive_straight(cx if axis == "x" else cy, heading, backward=True)
+    # remember every tile we passed
+    tile = start_tile
+    while tile != tile_at(x, y) and len(trail) < 500:
+        tile = neighbour(tile, heading)
+        trail.append(tile)
+    return ok
+
+
+def follow_tiles(tiles):
+    """
+    Drive through the centres of `tiles`. Each tile must share a row or a
+    column with the one before it. Tiles in a straight line are driven in one go.
+    """
+    tiles = [t for i, t in enumerate(tiles) if i == 0 or t != tiles[i - 1]]
+    for i in range(1, len(tiles)):
+        a, b = tiles[i - 1], tiles[i]
+        c = tiles[i + 1] if i + 1 < len(tiles) else None
+        if c and (a[0] == b[0] == c[0] or a[1] == b[1] == c[1]):
+            continue                                 # straight through b
+        cx, cy = tile_center(b)
+        ok = go_leg("y", cy) if a[0] == b[0] else go_leg("x", cx)
+        if not ok:
+            return False
+    return True
+
+
+# ---------------------------------------------------------------------------
 # Grid
-# =============================================================================
+# ---------------------------------------------------------------------------
 def tile_center(tile):
     return ((tile[0] + 0.5) * TILE, (tile[1] + 0.5) * TILE)
 
@@ -173,7 +393,7 @@ def tile_at(px, py):
 
 
 def in_bounds(tile):
-    return MIN_TILE_X <= tile[0] <= MAX_TILE_X and MIN_TILE_Y <= tile[1] <= MAX_TILE_Y
+    return MIN_X <= tile[0] <= MAX_X and MIN_Y <= tile[1] <= MAX_Y
 
 
 def neighbour(tile, heading):
@@ -185,508 +405,190 @@ def heading_between(a, b):
     for h in DIRS:
         if neighbour(a, h) == tuple(b):
             return h
-    raise ValueError(f"Tiles {a} and {b} are not next to each other")
+    raise ValueError(f"{a} and {b} are not next to each other")
 
 
-def sensor_side(heading):
-    """Direction the ultrasonic points when the robot faces `heading`."""
-    return (heading + US_SIDE * 90) % 360
-
-
-def other_side(heading):
-    return (heading - US_SIDE * 90) % 360
-
-
-def street_entrance(s1, s2):
+def shortest_path(start, goal, boxes=(), only=None):
     """
-    The tiles on both sides of the s1-s2 edge: (approach, entry). The street
-    is assumed to be on the side away from the origin.
+    Breadth-first search from start to goal around the known boxes (tries
+    straight on first). With `only`, use just those tiles.
     """
-    (x1, y1), (x2, y2) = s1, s2
-    if x1 == x2 and abs(y1 - y2) == 1:
-        j = min(y1, y2)
-        a, b = (x1 - 1, j), (x1, j)
-    elif y1 == y2 and abs(x1 - x2) == 1:
-        i = min(x1, x2)
-        a, b = (i, y1 - 1), (i, y1)
-    else:
-        raise ValueError(f"s1={s1} and s2={s2} must be next to each other")
-    if math.hypot(*tile_center(b)) < math.hypot(*tile_center(a)):
-        a, b = b, a
-    return a, b
-
-
-def shortest_path(start, goal, avoid):
-    """Tiles from start to goal around the tiles in `avoid` (fewest turns among the shortest)."""
-    order = itertools.count()               # tie-breaker for the queue
-    queue = [(0, next(order), start, None, [start])]
-    done = set()
+    queue, seen = deque([[start]]), {start}
     while queue:
-        cost, _, tile, h, path = heapq.heappop(queue)
-        if tile == goal:
+        path = queue.popleft()
+        if path[-1] == goal:
             return path
-        if (tile, h) in done:
-            continue
-        done.add((tile, h))
-        for nh in DIRS:
-            nt = neighbour(tile, nh)
-            if in_bounds(nt) and nt not in avoid:
-                turn = 0.5 if h is not None and nh != h else 0
-                heapq.heappush(queue, (cost + 1 + turn, next(order), nt, nh, path + [nt]))
+        order = list(DIRS)
+        if len(path) > 1:
+            h = heading_between(path[-2], path[-1])
+            order.remove(h)
+            order.insert(0, h)
+        for h in order:
+            n = neighbour(path[-1], h)
+            if in_bounds(n) and n not in boxes and n not in seen and (only is None or n in only):
+                seen.add(n)
+                queue.append(path + [n])
     return None
 
 
-# =============================================================================
-# Correcting the odometry
-# =============================================================================
-def correct_from_bump(heading):
-    """The bumper is on a box face, which lies on a grid line."""
-    global x, y
-    sign = 1 if heading in (0, 90) else -1
-    centre = y if heading in (0, 180) else x
-    bumper = centre + sign * BUMPER_OFFSET
-    line = round(bumper / TILE) * TILE
-    if abs(line - bumper) <= 8:
-        if heading in (0, 180):
-            y = line - sign * BUMPER_OFFSET
-        else:
-            x = line - sign * BUMPER_OFFSET
+def street_entrance(s1, s2):
+    """The two tiles on each side of the s1-s2 edge: (approach, entry)."""
+    (x1, y1), (x2, y2) = s1, s2
+    if x1 == x2:
+        a, b = (x1 - 1, min(y1, y2)), (x1, min(y1, y2))
+    else:
+        a, b = (min(x1, x2), y1 - 1), (min(x1, x2), y1)
+    if math.hypot(*tile_center(b)) < math.hypot(*tile_center(a)):
+        a, b = b, a                                  # approach = closer to the origin
+    return a, b
 
 
-def correct_from_side_wall(tile, facing, distance, gain=1.0, max_away=8.0):
-    """
-    The ultrasonic reads `distance` to the box beside `tile`. Move the
-    odometry across the street to agree. A slanted echo can only read too
-    long, so a reading that puts us closer to the wall is trusted up to 8 cm;
-    one that puts us farther away only up to `max_away`.
-    """
-    global x, y
-    cx, cy = tile_center(tile)
-    rad = math.radians(facing)
-    rx, ry = math.cos(rad), -math.sin(rad)               # unit vector to the right
-    across_odo = (x - cx) * rx + (y - cy) * ry
-    tilt = math.radians(angle_diff(theta, facing))
-    across_wall = US_SIDE * (TILE / 2 - (distance + US_SIDE_OFFSET) * math.cos(tilt))
-    error = across_wall - across_odo
-    closer = error * US_SIDE > 0
-    if abs(error) <= (8.0 if closer else max_away):
-        x += gain * error * rx
-        y += gain * error * ry
-
-
-def fix_heading_from_wall(facing):
-    """
-    Driving straight along a wall, the distance shrinks if we drift toward
-    it: fit a line to distance vs. distance driven to get the true heading.
-    """
-    global theta
-    s = [p[0] for p in wall_run]
-    d = [p[1] for p in wall_run]
-    n = len(s)
-    if n < 6:
-        return
-    ms, md = sum(s) / n, sum(d) / n
-    slope = sum((a - ms) * (b - md) for a, b in zip(s, d)) / sum((a - ms) ** 2 for a in s)
-    spread = math.sqrt(sum((b - md - slope * (a - ms)) ** 2 for a, b in zip(s, d)) / n)
-    odo_offset = sum(angle_diff(p[2], facing) for p in wall_run) / n
-    wall_run.clear()
-    if spread > 1.5 or abs(slope) > 0.3:               # noisy: don't trust it
-        return
-    error = -US_SIDE * math.degrees(math.asin(slope)) - odo_offset
-    if abs(error) <= 10:
-        theta = (theta + 0.7 * error) % 360
-
-
-def follow_wall(tile, facing, reading):
-    """Use one ultrasonic reading taken while driving beside `tile`."""
-    if reading >= WALL_THRESHOLD or abs(angle_diff(theta, facing)) > 12:
-        return                                   # no box there, or beam too slanted
-    if reading >= 4:                             # closer readings are clipped
-        wall_run.append((odo_dist, reading, theta))
-    while wall_run and wall_run[0][0] < odo_dist - 30:
-        wall_run.pop(0)                          # keep the last 30 cm
-    # A slanted echo off the next box changes fast as we move, so a big move
-    # away from the wall needs the last 4 cm of readings to agree.
-    recent = [p for p in wall_run if p[0] >= odo_dist - 4]
-    steady = (recent and odo_dist - recent[0][0] >= 3
-              and max(p[1] for p in recent) - min(p[1] for p in recent) <= 2)
-    correct_from_side_wall(tile, facing, reading, gain=0.25, max_away=8 if steady else 4)
-    if wall_run and wall_run[-1][0] - wall_run[0][0] >= 15:
-        fix_heading_from_wall(facing)
-
-
-def tile_beside_sensor(facing):
-    """
-    The tile the ultrasonic is level with, or None when its beam would
-    straddle two tiles (within 6 cm of a tile edge).
-    """
-    rad = math.radians(facing)
-    sx = x + US_FORWARD_OFFSET * math.sin(rad)
-    sy = y + US_FORWARD_OFFSET * math.cos(rad)
-    along = sy if facing in (0, 180) else sx
-    frac = (along / TILE) % 1
-    return None if min(frac, 1 - frac) * TILE < 6 else tile_at(sx, sy)
-
-
-def side_is_map_edge(tile, facing):
-    return not in_bounds(neighbour(tile, sensor_side(facing)))
-
-
-# =============================================================================
-# Motion
-# =============================================================================
-def recentre():
-    """
-    The robot only just fits the street when it turns. If it is off the
-    tile's centre line, back up a little and drive back: following the line
-    pulls it onto the centre.
-    """
-    axis = nearest_axis(theta)
-    if abs(angle_diff(axis, theta)) > 10:
-        return
-    cx, cy = tile_center(tile_at(x, y))
-    ux, uy = DIRS[axis]
-    across = (x - cx) * uy - (y - cy) * ux
-    along = (x - cx) * ux + (y - cy) * uy
-    if abs(across) <= 1.5 or abs(along) > TILE / 4:
-        return
-    print(f"  Re-centring ({across:+.1f} cm off the centre line)")
-    drive_line((cx - 6 * ux, cy - 6 * uy), (axis + 180) % 360, reverse=True, dps=BACKUP_DPS)
-    drive_line((cx, cy), axis, dps=PROBE_DPS)
-
-
-def turn_to(target):
-    """
-    Turn in place. If the front catches a box while turning, back away a
-    little and carry on (turning against a box ruins the heading).
-    """
-    target %= 360
-    update_odometer()
-    if abs(angle_diff(target, theta)) > 30:
-        recentre()
-    wall_run.clear()
-    start, backoffs = time.time(), 0
-    try:
-        while abs(angle_diff(target, theta)) > 1.5 and time.time() - start < 6:
-            if bumped() and backoffs < 4:
-                backoffs += 1
-                rad = math.radians(theta)
-                drive_line((x - TURN_BACKOFF * math.sin(rad), y - TURN_BACKOFF * math.cos(rad)),
-                           (theta + 180) % 360, reverse=True, dps=BACKUP_DPS)
-                continue
-            delta = angle_diff(target, theta)
-            speed = clamp(abs(delta) * 5, 45, TURN_DPS)
-            if delta > 0:
-                set_wheels(speed, -speed)
-            else:
-                set_wheels(-speed, speed)
-            time.sleep(0.01)
-            update_odometer()
-    finally:
-        stop_motors()
-        time.sleep(0.1)
-        update_odometer()
-
-
-def drive_line(target, heading, reverse=False, dps=DRIVE_DPS):
-    """
-    Drive along the line through `target` in direction `heading` and stop at
-    `target`. Forward moves stop when the bumper is pressed. When moving
-    along the grid, the side ultrasonic is read every loop (follow_wall).
-    Returns OK, BUMP or FAIL (stuck for too long).
-    """
-    tx, ty = target
-    if abs(angle_diff(nearest_axis(heading), heading)) < 3:
-        heading = nearest_axis(heading)
-    ux, uy = math.sin(math.radians(heading)), math.cos(math.radians(heading))
-    facing = (heading + 180) % 360 if reverse else heading
-    cm_per_s = dps / 360 * 2 * math.pi * RADIUS
-    give_up = time.time() + 5 + 1.5 * math.hypot(tx - x, ty - y) / cm_per_s
-    try:
-        while True:
-            update_odometer()
-            dx, dy = tx - x, ty - y
-            along = dx * ux + dy * uy                  # distance left
-            if along <= 0.5:
-                return OK
-            if time.time() > give_up:
-                print("Move failed (stuck?)")
-                return FAIL
-            if not reverse and bumped():
-                print("Bump!")
-                return BUMP
-
-            if heading % 90 == 0:                      # along the grid
-                reading = read_us()
-                beside = tile_beside_sensor(facing)
-                if beside and reading and not side_is_map_edge(beside, facing):
-                    follow_wall(beside, facing, reading)
-
-            speed = dps
-            if along < 6:                               # slow down for the stop
-                speed = max(min(STOP_DPS, dps), dps * along / 6)
-            # Steer back onto the line (across > 0: we are right of it)
-            across = -dx * uy + dy * ux
-            desired = heading - math.degrees(math.atan2(across, 15))
-            error = angle_diff(desired, theta + (180 if reverse else 0))
-            steer = clamp(6 * error, -speed / 2, speed / 2)
-            if reverse:
-                set_wheels(-speed + steer, -speed - steer)
-            else:
-                set_wheels(speed + steer, speed - steer)
-            time.sleep(0.01)
-    finally:
-        stop_motors()
-        time.sleep(0.05)
-        update_odometer()
-
-
-def go_to(point):
-    """Turn toward a point and drive to it. Returns OK, BUMP or FAIL."""
-    dx, dy = point[0] - x, point[1] - y
-    if math.hypot(dx, dy) < 1:
-        return OK
-    bearing = math.degrees(math.atan2(dx, dy)) % 360
-    turn_to(bearing)
-    return drive_line(point, bearing)
-
-
-def back_up_to(point):
-    """Reverse straight along the current axis until level with `point`."""
-    return drive_line(point, (nearest_axis(theta) + 180) % 360, reverse=True, dps=BACKUP_DPS)
-
-
-def follow_tiles(tiles):
-    """Drive through the centres of a list of neighbouring tiles. Returns OK, BUMP or FAIL."""
-    i = 0
-    while i < len(tiles) - 1:
-        # Drive each straight run in one go
-        h = heading_between(tiles[i], tiles[i + 1])
-        j = i + 1
-        while j + 1 < len(tiles) and heading_between(tiles[j], tiles[j + 1]) == h:
-            j += 1
-        result = go_to(tile_center(tiles[j]))
-        if result != OK:
-            return result
-        i = j
-    return OK
-
-
-# =============================================================================
-# Sensing tiles
-# =============================================================================
-def probe_side_here(tile, facing):
-    """Stopped at the centre of `tile`: is there a box on the sensor side?"""
-    if side_is_map_edge(tile, facing):
-        return True                       # the table edge bounds the street
-    distance = read_us_median()
-    is_wall = distance < WALL_THRESHOLD
-    if is_wall:
-        correct_from_side_wall(tile, facing, distance)
-    print(f"  {NAMES[sensor_side(facing)]} of {tile}: {distance:5.1f} cm -> "
-          f"{'WALL' if is_wall else 'open'}")
-    return is_wall
-
-
-def probe_front(tile, heading):
-    """From the centre of `tile`, nudge forward 6 cm: True if the bumper hits a box."""
-    cx, cy = tile_center(tile)
-    dx, dy = DIRS[heading]
-    if drive_line((cx + 6 * dx, cy + 6 * dy), heading, dps=PROBE_DPS) == BUMP:
-        correct_from_bump(heading)
-        back_up_to(tile_center(tile))
-        print(f"  {NAMES[heading]}: bump -> WALL")
-        return True
-    print(f"  {NAMES[heading]}: open")
-    return False
-
-
-def drive_tile(tile, heading):
-    """
-    Drive from the centre of `tile` to the centre of the next tile along
-    `heading` and look at its sensor side.
-
-    Returns (result, side_wall), where side_wall says if the next tile has a
-    box on the sensor side, and result is:
-      OK     arrived at the centre of the next tile
-      FRONT  arrived, and bumped the box in front of the next tile
-      BUMP   the next tile is blocked (backed up to the centre of `tile`)
-      FAIL
-    """
-    nxt = neighbour(tile, heading)
-    result = drive_line(tile_center(nxt), heading)
-    if result == BUMP:
-        # The bump fixes where we are: were we still in `tile`, or already
-        # in `nxt` (odometry behind) and touching the box in front of it?
-        correct_from_bump(heading)
-        if tile_at(x, y) == nxt:
-            result = FRONT
-            print(f"  {NAMES[heading]} of {nxt}: bump -> WALL")
-            back_up_to(tile_center(nxt))
-        else:
-            print(f"  {NAMES[heading]} of {tile}: bump -> WALL")
-            back_up_to(tile_center(tile))
-            return BUMP, None
-    if result == FAIL:
-        return FAIL, None
-    trail.append(nxt)
-    return result, probe_side_here(nxt, heading)
-
-
-# =============================================================================
+# ---------------------------------------------------------------------------
 # Phase 1
-# =============================================================================
-def go_to_approach(approach, entry):
-    """
-    Shortest path to the approach tile. A bump marks the tile in front as a
-    box: back up and find another way. Returns True when there.
-    """
-    here = min(((0, 0), (-1, 0), (0, -1), (-1, -1)),
-               key=lambda t: abs(t[0] - approach[0]) + abs(t[1] - approach[1]))
-    go_to(tile_center(here))
-    trail.append(here)
-    boxes = {entry}                         # don't go through the street itself
-    for _ in range(8):
-        path = shortest_path(here, approach, boxes)
-        if path is None:
-            return False
-        print(f"Path to the street: {path}")
-        result = follow_tiles(path)
-        if result == OK:
-            trail.extend(path[1:])
-            return True
-        if result == FAIL:
-            return False
-        correct_from_bump(nearest_axis(theta))
-        stopped = tile_at(x, y)
-        if stopped not in path:
-            return False
-        box = neighbour(stopped, nearest_axis(theta))
-        print(f"  Box at {box} - going around it")
-        boxes.add(box)
-        back_up_to(tile_center(stopped))
-        trail.extend(path[1:path.index(stopped) + 1])
-        here = stopped
-    return False
+# ---------------------------------------------------------------------------
+def side_has_wall(tile, facing):
+    """Ultrasonic check of the side it faces. The map edge counts as a wall."""
+    side = (facing + US_SIDE * 90) % 360
+    if not in_bounds(neighbour(tile, side)):
+        log(f"  side {side}: map edge -> WALL")
+        return True
+    distance = read_us()
+    wall = distance < WALL_THRESHOLD
+    log(f"  side {side}: {distance:.0f} cm -> {'WALL' if wall else 'open'}")
+    return wall
+
+
+def try_move(tile, heading, visited):
+    """Drive to the next tile along `heading`. False if it is blocked."""
+    nxt = neighbour(tile, heading)
+    if not in_bounds(nxt) or nxt in visited:
+        return False
+    cx, cy = tile_center(nxt)
+    return go_leg("y", cy) if heading in (0, 180) else go_leg("x", cx)
 
 
 def walk_street(approach, heading):
     """
-    The robot is on `approach` facing the street. Map it.
-    Returns (street, exit_tile):
-      street      [{"tile": (i, j), "walls": {heading: is_wall}}] from the entrance
-      exit_tile   the first open tile after the street, or None
+    On `approach` facing the street: map it.
+    Returns (street, exit_tile, wrong_side).
     """
-    street, visited = [], {approach}
-
-    def blocked(t):
-        return not in_bounds(t) or t in visited
-
-    result, side_wall = drive_tile(approach, heading)
-    if result in (BUMP, FAIL):
-        print("Could not enter the street.")
-        return street, None
+    visited = {approach}
+    street = []
+    if not try_move(approach, heading, visited):
+        log("Could not enter the street.")
+        return street, None, False
     tile = neighbour(approach, heading)
 
-    while True:
+    while time.time() - START + time_home() < TIME_LIMIT:
         visited.add(tile)
-        side, other, ahead = sensor_side(heading), other_side(heading), neighbour(tile, heading)
-        front_wall = result == FRONT
-        print(f"Tile {tile} heading {NAMES[heading]}: {NAMES[side]} "
-              f"{'WALL' if side_wall else 'open'}")
+        side = (heading + US_SIDE * 90) % 360        # where the ultrasonic looks
+        other = (heading - US_SIDE * 90) % 360
+        log(f"Tile {tile}, heading {heading}")
 
-        if side_wall:
-            # 1. Straight on (a bump means the front is a wall)
-            if not front_wall and not blocked(ahead):
-                result, next_wall = drive_tile(tile, heading)
-                if result == FAIL:
-                    print("Move failed - stopping mapping.")
-                    return street, None
-                if result != BUMP:
-                    street.append({"tile": tile, "walls": {side: True, heading: False, other: True}})
-                    tile, side_wall = ahead, next_wall
-                    continue
-            # 2. Front is a wall: turn to the other side, or it is a dead end
-            turn_tile = neighbour(tile, other)
-            if not blocked(turn_tile):
-                turn_to(other)
-                result, next_wall = drive_tile(tile, other)
-                if result == FAIL:
-                    print("Move failed - stopping mapping.")
-                    return street, None
-                if result != BUMP:
-                    street.append({"tile": tile, "walls": {side: True, heading: True, other: False}})
-                    tile, heading, side_wall = turn_tile, other, next_wall
-                    continue
+        if side_has_wall(tile, heading):
+            if try_move(tile, heading, visited):              # straight on
+                street.append({"tile": tile, "walls": {side: True, heading: False, other: True}})
+                tile = neighbour(tile, heading)
+                continue
+            if try_move(tile, other, visited):                # turn away from sensor
+                street.append({"tile": tile, "walls": {side: True, heading: True, other: False}})
+                tile, heading = neighbour(tile, other), other
+                continue
             street.append({"tile": tile, "walls": {side: True, heading: True, other: True}})
-            print("Dead end: end of street.")
-            return street, None
+            log("Dead end.")
+            return street, None, False
 
-        # Sensor side open: the street turns that way (front and other side
-        # are walls), or we have left the street.
-        if front_wall:
-            turns_here = True
-        elif in_bounds(ahead):
-            turns_here = probe_front(tile, heading)
-        else:
-            # The front is the table edge, which says nothing: turn around
-            # and look at the other side with the ultrasonic instead.
-            print(f"  {NAMES[heading]}: map edge")
-            turn_to(heading + 180)
-            turns_here = probe_side_here(tile, (heading + 180) % 360)
-        if not turns_here:
-            print(f"Left the street at {tile}.")
-            return street, (tile if street else None)
-
+        # Sensor side open: turn around and look at the other side
+        execute_turn(heading + 180)
+        if not side_has_wall(tile, (heading + 180) % 360):
+            if not street:
+                return street, None, True                     # wrong side of the entrance
+            log(f"Left the street at {tile}.")
+            return street, tile, False
         street.append({"tile": tile, "walls": {side: False, heading: True, other: True}})
-        turn_tile = neighbour(tile, side)
-        if blocked(turn_tile):
-            print("Cannot continue (map edge).")
-            return street, None
-        turn_to(side)
-        result, side_wall = drive_tile(tile, side)
-        if result == BUMP:
+        if not try_move(tile, side, visited):                 # turn toward sensor side
             street[-1]["walls"][side] = True
-            print("Dead end: end of street.")
-            return street, None
-        if result == FAIL:
-            print("Move failed - stopping mapping.")
-            return street, None
-        tile, heading = turn_tile, side
+            log("Dead end.")
+            return street, None, False
+        tile, heading = neighbour(tile, side), side
+
+    log("Out of time for mapping.")
+    return street, None, False
+
+
+def path_home():
+    """Shortest way back to tile (0, 0) using only tiles we already drove on."""
+    return shortest_path(tile_at(x, y), (0, 0), only=set(trail) | {(0, 0)}) or [tile_at(x, y)]
+
+
+def time_home():
+    """Rough time (s) to drive path_home(): ~13 cm/s plus ~3 s per turn."""
+    path = path_home()
+    turns = sum(1 for a, b, c in zip(path, path[1:], path[2:])
+                if heading_between(a, b) != heading_between(b, c))
+    return len(path) * TILE / 13 + 3 * turns + 8        # + 8 s for the last bit to the origin
+
+
+def go_to_street(approach, entry):
+    """Shortest path to the approach tile. A bump = a box: remember it and replan."""
+    boxes = {entry}                                  # don't drive through the street
+    for _ in range(6):
+        if time.time() - START + time_home() > TIME_LIMIT - 20:
+            return False                             # keep time to map something
+        here = tile_at(x, y)
+        path = shortest_path(here, approach, boxes)
+        if path is None:
+            return False
+        log(f"Path to the street: {path}")
+        if follow_tiles(path):
+            return True
+        box = neighbour(tile_at(x, y), round(theta / 90) % 4 * 90)
+        log(f"  box at {box}")
+        boxes.add(box)
+    return False
 
 
 def go_home():
-    """Retrace every tile visited, in reverse, then go to (0, 0) and face +y."""
-    print("\nGoing home")
-    path = []
-    for tile in reversed(trail):
-        if not path or path[-1] != tile:
-            path.append(tile)
-    follow_tiles(path)
-    go_to((0.0, 0.0))
-    turn_to(0)
-    print(f"Home: x={x:.1f} cm, y={y:.1f} cm, heading={theta:.1f} deg")
+    """Drive back to tile (0, 0) over known tiles, then to the origin facing +y."""
+    log(f"Going home (estimate {time_home():.0f} s): {path_home()}")
+    follow_tiles(path_home())
+    go_leg("y", 0)
+    go_leg("x", 0, lines=False)                      # along the y = 0 line: no lines
+    execute_turn(0)
+    log("Home")
 
 
 def run_phase1(s1, s2, d1, d2):
+    global START
+    START = time.time()
     approach, entry = street_entrance(s1, s2)
-    heading_in = heading_between(approach, entry)
-    print(f"Street entrance between {s1} and {s2}: approach {approach}, "
-          f"entry {entry}, heading {NAMES[heading_in]}")
+    heading = heading_between(approach, entry)
+    log(f"Approach {approach}, entry {entry}, heading {heading}")
+
+    # Origin -> centre of tile (0, 0). The first leg runs along the x = 0 line.
+    go_leg("y", TILE / 2, lines=False)
+    go_leg("x", TILE / 2)
+    trail[:] = [(0, 0)]
 
     street, exit_tile = [], None
-    if go_to_approach(approach, entry):
-        turn_to(heading_in)
-        street, exit_tile = walk_street(approach, heading_in)
+    if go_to_street(approach, entry):
+        execute_turn(heading)
+        street, exit_tile, wrong_side = walk_street(approach, heading)
+        if wrong_side:
+            # We are on `entry`; the street is behind us, past `approach`
+            log("Street is on the other side - swapping.")
+            approach, entry, heading = entry, approach, (heading + 180) % 360
+            execute_turn(heading)
+            street, exit_tile, _ = walk_street(approach, heading)
     else:
-        print("Could not reach the approach tile.")
+        log("Could not reach the approach tile.")
     go_home()
 
     street_map = {
         "s1": list(s1), "s2": list(s2), "d1": list(d1), "d2": list(d2),
         "approach_tile": list(approach),
         "entry_tile": list(entry),
-        "entry_heading": heading_in,
+        "entry_heading": heading,
         "street": [{"tile": list(s["tile"]),
                     "walls": {str(h): w for h, w in sorted(s["walls"].items())}}
                    for s in street],
@@ -695,24 +597,64 @@ def run_phase1(s1, s2, d1, d2):
     }
     with open(MAP_FILE, "w") as f:
         json.dump(street_map, f, indent=2)
-    print("Street tiles:", [s["tile"] for s in street])
-    print("Exit tile:", exit_tile)
+    log(f"Street tiles: {[s['tile'] for s in street]}")
+    log(f"Exit tile: {exit_tile}")
+    log(f"Phase 1 time: {time.time() - START:.1f} s")
     return street_map
 
 
-def parse_args(args):
+# ---------------------------------------------------------------------------
+# Tests: run one piece at a time (robot in the centre of a tile, facing +y)
+# ---------------------------------------------------------------------------
+def run_test(name, arg):
+    global x, y
+    x, y = tile_center((0, 0))           # so the grid lines are where the code expects
+    if name == "sensors":
+        while True:
+            print(f"L={left_value()} ({'LINE' if left_on_line() else 'floor'}) | "
+                  f"R={right_value()} ({'LINE' if right_on_line() else 'floor'}) | "
+                  f"US={us_sensor.get_cm()} | touch={bumped()}")
+            time.sleep(0.2)
+    elif name == "turn":
+        execute_turn(float(arg or 90))
+        log("turn done")
+    elif name in ("drive", "nolines"):
+        tiles = int(arg or 1)
+        log(f"driving {tiles} tile(s), lines {'ON' if name == 'drive' else 'OFF'}")
+        drive_straight(y + tiles * TILE, 0, lines=(name == "drive"))
+        log(f"done - measure: the robot should be {tiles * TILE:.1f} cm ahead, facing straight")
+    elif name == "wall":
+        log(f"side wall check: {read_us():.1f} cm "
+            f"(wall if < {WALL_THRESHOLD:.1f}, centred = {BAND_CENTER:.1f})")
+    elif name == "square":
+        start = (x, y)
+        for h, (tx, ty) in zip((0, 90, 180, 270), ((x, y + TILE), (x + TILE, y + TILE),
+                                                   (x + TILE, y), (x, y))):
+            execute_turn(h)
+            drive_straight(ty if h in (0, 180) else tx, h)
+        execute_turn(0)
+        log(f"square done - odometry error from start: "
+            f"{x - start[0]:+.1f}, {y - start[1]:+.1f} cm. Measure the real error too.")
+    else:
+        sys.exit(f"Unknown test '{name}'. See the top of this file.")
+
+
+def parse_points(args):
     if not args:
         args = [input(f"{name} (x,y): ") for name in ("s1", "s2", "d1", "d2")]
-    nums = [int(round(float(n))) for n in re.findall(r"-?\d+(?:\.\d+)?", " ".join(args))]
+    nums = [int(n) for n in re.findall(r"-?\d+", " ".join(args))]
     if len(nums) != 8:
-        print(__doc__)
         sys.exit("Expected 4 points: s1 s2 d1 d2 (each as x,y)")
     return tuple(tuple(nums[i:i + 2]) for i in range(0, 8, 2))
 
 
 if __name__ == "__main__":
     try:
-        run_phase1(*parse_args(sys.argv[1:]))
+        args = sys.argv[1:]
+        if args and args[0].isalpha():
+            run_test(args[0], args[1] if len(args) > 1 else None)
+        else:
+            run_phase1(*parse_points(args))
     except KeyboardInterrupt:
         print("\nStopped by user.")
     finally:
