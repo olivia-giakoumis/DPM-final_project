@@ -1,238 +1,171 @@
 # ECSE 211 Final Project – Snow Removal Robot
 
-An autonomous robot that maps a city street (Phase 1) and then carries the "snow" (pom-poms) out of it using a front conveyor belt (Phase 2).
+An autonomous robot that maps a city street (Phase 1) and then carries the "snow" (pom-poms) out of it with a conveyor belt and a trapdoor container (Phase 2).
 
-> **Status:** Phase 1 (mapping) is implemented. Phase 2 (snow removal) is a placeholder.
+The robot program is **`final_project.py`**.
 
 ---
 
 ## Hardware
 
-| Part                        | Port | Notes                                             |
-|-----------------------------|------|---------------------------------------------------|
-| Left drive motor            | A    | Mounted backwards (negative dps = forward)        |
-| Right drive motor           | B    | Mounted backwards (negative dps = forward)        |
-| Conveyor belt motor         | C    | Picks up pom-poms (Phase 2), idle in Phase 1     |
-| Left color sensor           | S1   | Looks down, detects the black grid lines         |
-| Right color sensor          | S2   | Looks down, detects the black grid lines         |
-| EV3 ultrasonic sensor       | S3   | On the **left side**, measures the wall beside the robot |
-| Touch sensor                | S4   | On the front, bump detection (a press = wall ahead) |
+| Part                  | Port | Notes                                                        |
+|-----------------------|------|--------------------------------------------------------------|
+| Conveyor belt motor   | A    | Lifts the pom-poms into the container                        |
+| Right drive motor     | B    | Mounted backwards (negative dps = forward)                   |
+| Left drive motor      | C    | Mounted backwards (negative dps = forward)                   |
+| Trapdoor motor        | D    | Opens the container's trapdoor. Must be **closed** at start  |
+| EV3 ultrasonic sensor | S1   | On the **right side**, measures the wall beside the robot    |
+| Touch sensor          | S2   | On the front, a press = wall ahead                           |
 
-If the ultrasonic is on the right side instead, set `US_SIDE = 1`.
-
-All ports and dimensions are constants at the top of `final.py`. Change them there if your build is different.
+If the ultrasonic is on the left side instead, set `US_SIDE = -1`.
 
 ---
 
 ## Running
 
-The robot only gets **four points** from the facilitator: `s1`, `s2` (the street entrance) and `d1`, `d2` (the snow drop-off). Each point is `x,y` in grid units.
+The facilitator gives four points: `s1`, `s2` (the street entrance) and `d1`, `d2` (the drop-off). Each point is `x,y` in grid units.
 
 ```bash
-# pass the points on the command line: s1 s2 d1 d2
-python3 final.py 1,3 1,2 2,-1 3,-1
-
-# or run with no arguments and it will ask for each point
-python3 final.py
+python3 final_project.py 1,3 2,3 2,-1 3,-1     # s1 s2 d1 d2
+python3 final_project.py                       # asks for the points
 ```
-
-`(1,3)` and `1 3` are also accepted for a point. The program stops with a usage message if it doesn't get exactly four points.
 
 ### Demo procedure
 
-1. Place the robot on the origin `(0,0)`, **facing +y** (toward the top of the map).
-2. Start the program with the four points from the facilitator.
+1. Put the robot on the origin `(0,0)`, **facing +y**, with the **trapdoor closed** and the container empty.
+2. Start the program with the four points.
 3. **Phase 1** runs: the robot maps the street and comes back to the origin.
-4. The program pauses with `Waiting for facilitator. Press Enter to start Phase 2...`.
-5. When the facilitator has added the snow and says to go, press **Enter**.
-6. Press **Ctrl+C** at any time to stop the robot safely (motors stop and the brick resets).
+4. The program waits at `Press Enter to start phase 2...`.
+5. When the facilitator has added the snow and says go, press **Enter**. Phase 2 runs and ends at the origin.
+6. **Ctrl+C** stops everything at any time.
 
 ---
 
 ## Coordinate system
 
-- The map is a 9 × 5 grid of 30.48 cm tiles. Valid intersections are x ∈ [−1, 8], y ∈ [−1, 4].
-- `(0,0)` is the lower-left intersection; the inputs `s1, s2, d1, d2` are intersections.
-- Tile `(i, j)` is the square whose lower-left corner is `(i, j)`. Its centre is `(i + 0.5, j + 0.5)`.
-- Heading: **0° = +y, 90° = +x**, increasing clockwise.
-- Odometry is tracked in cm.
+- 9 × 5 grid of 30.48 cm tiles. Intersections: x ∈ [−1, 8], y ∈ [−1, 4]. `(0,0)` is the lower-left intersection.
+- Tile `(i, j)` is the square whose lower-left corner is `(i, j)`.
+- Heading: **0° = +y, 90° = +x**, clockwise. Positions are in cm, tracked by odometry only.
 
 ---
 
 ## Phase 1: mapping
 
-1. **Find the entrance.** `s1`–`s2` is a one-tile edge with a tile on each side. The tile closer to the origin is the *approach tile* and the other one is the first street tile.
-   Example (sample map, `s1=(1,3)`, `s2=(1,2)`): approach tile `(0,2)`, first street tile `(1,2)`, heading in = 90° (+x).
-2. **Drive to the approach tile** with an L-shaped path (y first, then x). If the bumper hits something, the robot backs off, goes back and tries x first.
-3. **Walk the street one tile at a time.** The street is one tile wide with no branches, so on each tile:
-   - The **side ultrasonic** checks the wall on its side (left). A reading below `WALL_THRESHOLD` (≈ 22 cm) is a wall, and it also corrects the robot's position across the street.
-   - **Side wall:** the robot tries to drive **forward** one tile. If the **bumper** hits, the front is a wall. It corrects its position from the bump, backs up to the tile centre and tries the **other side**. Another bump means a dead end. Touching the walls is allowed in Phase 1.
-   - **Side open:** the robot turns around to point the ultrasonic at the other side. If that side is open too, the robot has left the street. If not, the street turns toward the open side.
-4. **Grid-line correction.** Every time a color sensor crosses a black grid line while driving forward, that wheel stops. The other wheel keeps creeping until its sensor reaches the line too. The robot is then square to the line, so it resets its heading to 0/90/180/270° and its x or y to that line.
-5. **Stop mapping** when one of these happens:
-   - the robot is on a tile with **no wall on either side** (it has left the street), which is recorded as the exit tile,
-   - a dead end,
-   - the street reaches the map edge,
-   - the next tile was already visited,
-   - the 75 s mapping budget (`MAPPING_BUDGET`) runs out, which leaves time to get home within the 2-minute limit.
+1. **Go to the entrance.** The robot drives an L to the middle of `s1–s2`. Its last leg is **parallel** to the entrance, so the street ends up on its left or right.
+2. **Find the street side.** It reads the ultrasonic. If it sees something closer than `STREET_CM`, the street is on the sensor's side and it turns that way. Otherwise it turns the other way (with the sensor on the right: something seen → turn right, nothing → turn left).
+3. **Map one tile at a time** (ultrasonic beside, bumper in front):
 
-   If the *first* street tile has no side walls, the entrance side was guessed wrong. The robot swaps sides and starts mapping again.
-6. **Return to the origin** by retracing its own path in reverse. Straight runs are merged into one move. At the end it turns to face +y.
-7. **Save the map** to `street_map.json`.
+   | Bumper  | Wall beside (ultrasonic) | Action                          |
+   |---------|--------------------------|---------------------------------|
+   | no bump | wall                     | keep going                      |
+   | bump    | wall                     | turn away from the sensor side  |
+   | bump    | no wall                  | turn toward the sensor side     |
+   | no bump | no wall                  | out of the street: exit found   |
+   | bump after turning | –             | dead end                        |
 
-### `street_map.json`
-
-```json
-{
-  "s1": [1, 3], "s2": [1, 2], "d1": [2, -1], "d2": [3, -1],
-  "approach_tile": [0, 2],
-  "entry_tile": [1, 2],
-  "entry_heading": 90,
-  "street": [
-    {"tile": [1, 2], "walls": {"0": true, "90": false, "180": true}},
-    ...
-  ],
-  "exit_tile": [5, -1],
-  "street_length_tiles": 7
-}
-```
-
-- `street`: the street tiles in order from the entrance. `walls` maps each heading (as a string) to `true` if there is a box in that direction.
-- `exit_tile`: the first open tile past the end of the street, or `null` if the street ended in a dead end, at the map edge, or because time ran out.
-
-Phase 2 will read this map.
-
----
+   While driving in the street, the ultrasonic keeps the robot `WALL_TARGET` cm from the wall with P control.
+4. **Come back** through the street tiles in reverse, along the same L, to `(0,0)`, facing +y.
 
 ## Phase 2: snow removal
 
-Not implemented yet. `run_phase2(street_map)` gets the Phase 1 map once the facilitator gives the go-ahead.
+The robot must not touch the walls in this phase.
+
+1. **Stay away from the street.** The street tiles and every tile touching them (diagonals too) are off-limits, except the tile outside the entrance and the exit tile.
+2. **Go to the entrance.** A shortest-path search over tile centres goes around the off-limits tiles. A turn costs half a tile, so it prefers straight lines.
+3. **Sweep.** Conveyor on, drive through the street at `SWEEP_SPEED` with wall following, stopping where Phase 1 stopped. Go out the exit, or back out of a dead end.
+4. **Drop-off.** Drive to the map tile next to `d1–d2`, let the belt run 1.5 s more, stop it, turn the back of the robot to the bucket, open the trapdoor for `DOOR_TIME` s, wait 2 s, close it.
+5. **Go home** to `(0,0)` and face +y.
+
+Wall following is only used inside the street. Everywhere else the robot drives on odometry.
 
 ---
 
 ## Flowcharts
 
-### Hardware
-
-```mermaid
-flowchart LR
-  OP["Operator laptop<br/>(SSH: s1 s2 d1 d2, Enter)"] --> PI
-  BAT["Battery pack"] --> BP
-  subgraph CTRL["Controller"]
-    PI["Raspberry Pi<br/>runs final.py"] <--> BP["BrickPi board"]
-  end
-  BP -- "set_dps" --> MA["Motor A<br/>left wheel"]
-  BP -- "set_dps" --> MB["Motor B<br/>right wheel"]
-  BP -- "set_dps" --> MC["Motor C<br/>conveyor belt"]
-  MA -- "encoder" --> BP
-  MB -- "encoder" --> BP
-  US["EV3 ultrasonic<br/>port S3, left side"] -- "side distance (cm)" --> BP
-  CL["Left color sensor<br/>port S1, down"] -- "grid line" --> BP
-  CR["Right color sensor<br/>port S2, down"] -- "grid line" --> BP
-  TS["Touch sensor<br/>port S4, front"] -- "bump" --> BP
-  MA --> DRV["Drive base<br/>2 wheels + caster"]
-  MB --> DRV
-  MC --> CONV["Front conveyor<br/>lifts pom-poms"]
-```
-
-### Program flow
+### Program
 
 ```mermaid
 flowchart TD
-  A([Start]) --> B{"Points given<br/>on command line?"}
-  B -- No --> C["Prompt for s1, s2, d1, d2"]
-  B -- Yes --> D["Parse 4 points"]
-  C --> D
-  D --> E{"Exactly 4 points?"}
-  E -- No --> F([Print usage and exit])
-  E -- Yes --> G["Init motors and sensors<br/>reset encoders, pose = (0,0), heading 0°"]
-  G --> H["Find entrance from s1-s2 edge:<br/>approach tile (closer to origin)<br/>and entry tile"]
-  H --> I["L-path to approach tile<br/>y first, then x"]
-  I --> J{"Blocked?"}
-  J -- "Yes (bump)" --> K["Back off, return, try x first"]
-  K --> L{"Blocked again?"}
-  L -- Yes --> R
-  L -- No --> M
-  J -- No --> M["Map street<br/>(see mapping loop)"]
-  M --> N{"Wrong side?<br/>(first tile has no side walls)"}
-  N -- Yes --> O["Swap approach and entry<br/>map again"]
-  O --> R
-  N -- No --> R["Retrace trail back to (0,0)<br/>face +y"]
-  R --> S["Save street_map.json<br/>print time OK / OVER TIME"]
-  S --> T[/"Wait for facilitator: press Enter"/]
-  T --> U["Phase 2: snow removal<br/>(not implemented yet)"]
-  U --> V([Stop motors, reset brick])
+  A([Start at 0,0 facing +y]) --> B["Read s1 s2 d1 d2"]
+  B --> C["Phase 1: map the street, return home"]
+  C --> D[/"Wait for Enter"/]
+  D --> E["Phase 2: collect, dump, return home"]
+  E --> F([Stop motors, reset brick])
 ```
 
-### Phase 1 mapping loop
+### Phase 1
 
 ```mermaid
 flowchart TD
-  A([Drive to entry tile centre]) --> B{"Past 75 s<br/>mapping budget?"}
-  B -- Yes --> Z([Stop mapping])
-  B -- No --> C["Ultrasonic: probe LEFT side"]
-  C --> D{"Left wall?"}
-  D -- No --> E["Turn around, probe RIGHT side"]
-  E --> F{"Right wall?"}
-  F -- No --> G{"First tile?"}
-  G -- Yes --> W([Wrong side: swap and retry])
-  G -- No --> X([Left the street: record exit tile])
-  F -- Yes --> H["Street turns left:<br/>record tile, drive left"]
-  H --> B
-  D -- Yes --> I["Drive forward one tile"]
-  I --> J{"Bump?"}
-  J -- No --> K["Record tile<br/>(front open, sides walls)"]
-  K --> B
-  J -- Yes --> L["Front = wall: correct from bump,<br/>back up to centre, drive right"]
-  L --> M{"Bump?"}
-  M -- No --> N["Record tile<br/>(street turns right)"]
-  N --> B
-  M -- Yes --> Y([Dead end: end of street])
+  A["L-path to middle of s1-s2<br/>(last leg parallel to it)"] --> B{"Ultrasonic sees<br/>something?"}
+  B -- Yes --> C["Turn toward the sensor side"]
+  B -- No --> D["Turn toward the other side"]
+  C --> E["Enter first street tile"]
+  D --> E
+  E --> F["Read side wall,<br/>try one tile forward"]
+  F --> G{"Bump?"}
+  G -- "No, wall beside" --> H["Record tile, continue"] --> F
+  G -- "No, no wall beside" --> I(["Exit found"])
+  G -- Yes --> J["Turn: away from the wall,<br/>or toward the open side"]
+  J --> K{"Bump?"}
+  K -- No --> F
+  K -- Yes --> L(["Dead end"])
+  I --> M["Retrace the street, L-path home"]
+  L --> M
 ```
 
-### Grid-line correction (while driving forward)
+### Phase 2
 
 ```mermaid
 flowchart TD
-  A["Driving forward"] --> B{"A color sensor<br/>just hit a line?"}
-  B -- No --> A
-  B -- "Both at once" --> E
-  B -- "One side" --> C["Stop that wheel,<br/>creep the other wheel"]
-  C --> D{"Other sensor on line<br/>within 1.5 s and 15°?"}
-  D -- No --> A
-  D -- Yes --> E["Heading = nearest 0/90/180/270°<br/>x or y = that grid line"]
-  E --> A
+  A["Block street + touching tiles"] --> B["Path to the tile outside the entrance"]
+  B --> C["Conveyor ON, sweep the street"]
+  C --> D{"Exit?"}
+  D -- Yes --> E["Leave through the exit"]
+  D -- No --> F["Back out of the dead end"]
+  E --> G["Path to the drop-off tile"]
+  F --> G
+  G --> H["Conveyor OFF, back to the bucket"]
+  H --> I["Open trapdoor, wait, close"]
+  I --> J["Path home, face +y"]
 ```
 
 ---
 
 ## Calibration checklist
 
-Check these values in `final.py` on the real robot before a demo:
+All constants are at the top of `final_project.py`.
 
-| Constant          | Default | How to check                                                                 |
-|-------------------|---------|------------------------------------------------------------------------------|
-| `RADIUS`          | 2.13 cm | Drive 100 cm by odometry and measure the real distance; scale to match.      |
-| `TRACK_WIDTH`     | 14.5 cm | Command a 360° turn; increase it if the robot over-turns, decrease if it under-turns. |
-| `MOTOR_DIR`       | −1      | Robot should drive *forward* on a positive `set_wheels`.                     |
-| `US_SIDE`         | −1 (left) | Side the ultrasonic faces: −1 = left, 1 = right.                           |
-| `US_SIDE_OFFSET`  | 8.0 cm  | Measure from the robot centre to the face of the side ultrasonic.            |
-| `WALL_THRESHOLD`  | `TILE − US_SIDE_OFFSET` | From a tile centre, a wall should read about 7 cm and an open side more than 38 cm. |
-| `COLOR_OFFSET`    | 3.0 cm  | How far the color sensors are ahead of the wheel axle (negative if behind).  |
-| `LINE_THRESHOLD`  | 200     | Print `left_color.get_value()` over the floor and over a line; pick a value between them. |
-| `BUMPER_OFFSET`   | 14.0 cm | Measure from the robot centre to the front of the touch sensor.              |
-| Sensor ports      | S1–S4   | `LEFT_COLOR_PORT`, `RIGHT_COLOR_PORT`, `ULTRASONIC_PORT`, `TOUCH_PORT` must match the cables. |
-| `DRIVE_DPS` / `TURN_MAX_DPS` | 300 / 280 | Raise them if Phase 1 runs close to the 2-minute limit, lower them if it slips. |
-| `MAPPING_BUDGET`  | 75 s    | Lower it if the trip home pushes Phase 1 past 120 s.                         |
+| Constant       | Value    | How to check                                                                 |
+|----------------|----------|------------------------------------------------------------------------------|
+| `RADIUS`       | 2.0 cm   | Drive 100 cm by odometry, measure the real distance, scale to match.         |
+| `TRACK`        | 14.0 cm  | Command a 360° turn: increase if it over-turns, decrease if it under-turns.  |
+| `FRONT`        | 22.0 cm  | Measure from the wheel axle to the front of the robot.                       |
+| `US_SIDE`      | +1       | +1 = ultrasonic on the right, −1 = left.                                     |
+| `WALL_CM`      | 20 cm    | Below this reading there is a wall beside the robot.                         |
+| `STREET_CM`    | 100 cm   | At the entrance, below this the street is on the sensor's side. Lower it if the robot picks the wrong side. |
+| `WALL_TARGET`  | 5 cm     | The ultrasonic reading when the robot is centred in the street.              |
+| `KP`           | 2.0      | Wall-following gain: raise it if the robot drifts, lower it if it wobbles.   |
+| `SPEED` / `TURN_SPEED` | 120 / 60 | Raise them if a phase runs close to the 2-minute limit.              |
+| `SWEEP_SPEED`  | 90       | Lower it if pom-poms get pushed away instead of picked up.                   |
+| `CONVEYOR_DPS` | 200      | The belt must carry pom-poms *up*. Flip the sign if it runs backwards.       |
+| `DOOR_DPS`     | 20       | Trapdoor speed. Flip the sign if it opens the wrong way.                     |
+| `DOOR_TIME`    | 12 s     | Time to fully open (and close) the trapdoor at `DOOR_DPS`.                   |
 
-The program prints its time at the end of Phase 1 and says `OK` or `OVER TIME`.
+---
+
+## Penalties to watch
+
+- The robot must **pause between the phases** and only restart on command (−2).
+- Each 5 s over the 2-minute limit in either phase (−1).
+- Each wall touch in **Phase 2** (−2). Phase 1 is allowed to touch.
 
 ---
 
 ## Files
 
-| File                          | Purpose                                     |
-|-------------------------------|---------------------------------------------|
-| `final.py`                    | Robot program (Phase 1 + Phase 2 stub)      |
-| `street_map.json`             | Generated by Phase 1                        |
-| `ECSE211_F26_Project-1.pdf`   | Project specification                       |
+| File                        | Purpose                              |
+|-----------------------------|--------------------------------------|
+| `final_project.py`          | Robot program (Phase 1 + Phase 2)    |
+| `final.py`                  | Older, longer version with color sensors |
+| `ECSE211_F26_Project-1.pdf` | Project specification                |
