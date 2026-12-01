@@ -1,5 +1,5 @@
 """
-Snow removal robot. Run: python3 goto_entrance.py 1,3 2,3 2,-1 3,-1   (s1 s2 d1 d2)
+Snow removal robot. Run: python3 final_project.py 1,3 2,3 2,-1 3,-1   (s1 s2 d1 d2)
 Start on (0, 0) facing +y with the trapdoor CLOSED.
 Heading: 0 = +y, 90 = +x (clockwise). Positions in cm. Tile (i, j) has its corner at (i, j).
 
@@ -21,13 +21,17 @@ SWEEP_SPEED = 90      # driving speed while collecting snow (deg/s)
 TURN_SPEED = 60       # turning speed (deg/s)
 BACKOFF = 3.0         # cm to back up after a bump
 US_SIDE = +1          # ultrasonic on the right (+1) or left (-1)
-WALL_CM = 20          # ultrasonic below this = wall beside the robot
+WALL_CM = 10          # ultrasonic below this = wall beside the robot
 STREET_CM = 100       # at the entrance: ultrasonic below this = the street is on that side
-WALL_TARGET = 5       # ultrasonic reading when centred in the street (cm). MEASURE THIS
-KP = 2.0              # wall following: degrees of steering per cm off WALL_TARGET
+WALL_TARGET = 7      # ultrasonic reading when centred in the street (cm). MEASURE THIS
+KP = 8.0              # wall following (P-type): wheel dps difference per cm off WALL_TARGET
+MAX_DELTA = 60        # cap on that wheel speed difference (deg/s)
+OPEN_CM = TILE + 5    # no wall for this many cm (and no bump) = out of the street
 CONVEYOR_DPS = 200    # flip the sign if the belt runs backwards
 DOOR_DPS = 20        # trapdoor speed; flip the sign if it opens the wrong way
 DOOR_TIME = 12      # s to open (or close) the trapdoor
+
+PRINT_EVERY = 0.2     # s between sensor printouts while driving
 
 DIRS = {0: (0, 1), 90: (1, 0), 180: (0, -1), 270: (-1, 0)}
 
@@ -39,6 +43,17 @@ left.reset_encoder()
 right.reset_encoder()
 x = y = theta = 0.0
 prev_l = prev_r = 0
+last_print = 0.0
+
+
+def log(tag, d=None, extra=""):
+    """Print the sensor readings and position, at most every PRINT_EVERY seconds."""
+    global last_print
+    if time.time() - last_print < PRINT_EVERY:
+        return
+    last_print = time.time()
+    d = us.get_cm() if d is None else d
+    print(f"[{tag}] us={d} touch={touch.is_pressed()} x={x:.1f} y={y:.1f} theta={theta:.1f} {extra}")
 
 
 # ------------------------------------------------------------------ moving
@@ -88,34 +103,96 @@ def straight(dist):
     stop()
 
 
-def go_to(tx, ty, follow=False, speed=SPEED):
-    """Turn toward (tx, ty) and drive to it. follow=True keeps WALL_TARGET cm from the wall
-    on the ultrasonic's side. On a bump: back up a little and return False."""
+def go_to(tx, ty, speed=SPEED):
+    """Turn toward (tx, ty) and drive to it, holding the heading with odometry.
+    On a bump: back up a little and return False."""
     heading = math.degrees(math.atan2(tx - x, ty - y)) % 360
     turn_to(heading)
     while math.hypot(tx - x, ty - y) > 1 and abs(error(math.degrees(math.atan2(tx - x, ty - y)))) < 90:
         if touch.is_pressed():
+            print(f"[bump] x={x:.1f} y={y:.1f} theta={theta:.1f}")
             stop()
             straight(-BACKOFF)
             return False
-        aim = heading
-        d = us.get_cm() if follow else None
-        if d is not None and d < WALL_CM:            # P control: too close -> steer away
-            aim -= US_SIDE * max(-15, min(15, KP * (WALL_TARGET - d)))
-        wheels(speed + 3 * error(aim), speed - 3 * error(aim))
+        log("go_to")
+        wheels(speed + 3 * error(heading), speed - 3 * error(heading))
         time.sleep(0.01)
         odometry()
     stop()
     return True
 
 
+def wall_follow(speed=SPEED):
+    """P-type wall following: drive forward, wheel speed difference = KP * (d - WALL_TARGET)
+    (too far -> steer toward the wall, too close -> steer away). No wall in range -> straight.
+    Returns ("bump" or "open", cm driven, tiles where the wall was beside us).
+    "open" = drove OPEN_CM without seeing the wall and without a bump."""
+    x0, y0, lost_at, tiles = x, y, None, []
+    while True:
+        driven = math.hypot(x - x0, y - y0)
+        if touch.is_pressed():
+            print(f"[bump] x={x:.1f} y={y:.1f} theta={theta:.1f}")
+            stop()
+            straight(-BACKOFF)
+            return "bump", driven, tiles
+        d = us.get_cm()
+        if d is not None and d < WALL_CM:
+            delta = max(-MAX_DELTA, min(MAX_DELTA, US_SIDE * KP * (d - WALL_TARGET)))
+            lost_at = None
+            if tile_of(x, y) not in tiles:
+                tiles.append(tile_of(x, y))
+        else:
+            delta = 0
+            lost_at = driven if lost_at is None else lost_at
+            if driven - lost_at > OPEN_CM:
+                stop()
+                return "open", driven, tiles
+        log("follow", d, f"delta={delta:.1f}")
+        wheels(speed + delta, speed - delta)
+        time.sleep(0.01)
+        odometry()
+
+
+def traverse(speed=SPEED):
+    """Follow the wall through the street, turning on bumps:
+    bump + wall beside -> turn away from it, bump + no wall beside -> turn toward it,
+    bump again right after a turn -> dead end: undo that turn and face back out the way we came.
+    Stops when there is no bump and no wall.
+    Returns (street tiles, exit tile or None for a dead end)."""
+    street, turn = [], None
+    for _ in range(20):
+        result, driven, seen = wall_follow(speed)
+        street += [t for t in seen if t not in street]
+        if result == "open":
+            print(f"[street] no bump, no wall -> out at {tile_of(x, y)}")
+            return street, tile_of(x, y)
+        if driven < TILE / 2 and turn is not None:
+            print("[street] bumped again right after turning -> dead end, facing back out")
+            turn_to(snap(theta - turn + 180))
+            return street, None
+        wall = us_cm() < WALL_CM
+        turn = -US_SIDE * 90 if wall else US_SIDE * 90
+        print(f"[street] bump, wall={wall} -> turning {'right' if turn > 0 else 'left'}")
+        turn_to(snap(theta + turn))
+    return street, None
+
+
 def us_cm():
     """Median of 5 ultrasonic readings."""
     readings = sorted((us.get_cm() or 255) for _ in range(5))
+    print(f"[us_cm] readings={readings} median={readings[2]}")
     return readings[2]
 
 
 # ------------------------------------------------------------------ tiles
+def snap(a):                       # nearest multiple of 90
+    return int(round(a / 90)) * 90 % 360
+
+
+def tile_of(px, py):
+    return (math.floor(px / TILE), math.floor(py / TILE))
+
+
 def step(tile, h):
     return (tile[0] + DIRS[h][0], tile[1] + DIRS[h][1])
 
@@ -128,20 +205,10 @@ def centre(tile):
     return ((tile[0] + 0.5) * TILE, (tile[1] + 0.5) * TILE)
 
 
-def spot(tile, h):
-    """Where the axle stops in tile when facing h: the front stays 2 cm short of the far edge."""
-    back = TILE / 2 - FRONT - 2
-    return (centre(tile)[0] + DIRS[h][0] * back, centre(tile)[1] + DIRS[h][1] * back)
-
-
-def enter(tile, h):
-    """Drive into tile facing h. False if there is a wall (bump) or it is off the map."""
-    return on_map(tile) and go_to(*spot(tile, h), follow=True)
-
-
 def plan(start, goals, blocked):
     """Shortest tile path from start to one of goals around blocked. A turn costs half a
-    tile so it prefers straight lines (turns are slow)."""
+    tile so it prefers straight lines (turns are slow). Between equally good paths it moves
+    along y first, then x (x moves cost a tiny bit more the earlier they happen)."""
     queue, came, n = [(0, 0, start, None, None)], {}, 0
     while queue:
         cost, _, tile, h, parent = heapq.heappop(queue)
@@ -158,7 +225,9 @@ def plan(start, goals, blocked):
             nt = step(tile, nh)
             if on_map(nt) and nt not in blocked:
                 n += 1
-                heapq.heappush(queue, (cost + 1 + (0.5 if h not in (None, nh) else 0), n, nt, nh, (tile, h)))
+                extra = 0.01 / (cost + 1) if nh in (90, 270) else 0   # y before x
+                heapq.heappush(queue, (cost + 1 + (0.5 if h not in (None, nh) else 0) + extra,
+                                       n, nt, nh, (tile, h)))
     return None
 
 
@@ -166,7 +235,13 @@ def travel(goals, blocked, street):
     """Drive through tile centres to the closest of goals, one go_to per straight line.
     If the safe path does not exist, only avoid the street itself."""
     start = (math.floor(x / TILE + 0.1), math.floor(y / TILE + 0.1))
+    if not on_map(start):                          # odometry says we are off the map: use the
+        start = (min(max(start[0], -1), 7), min(max(start[1], -1), 3))   # closest map tile
+        print(f"[travel] off the map at ({x:.0f}, {y:.0f}) -> starting from tile {start}")
     path = plan(start, goals, blocked) or plan(start, goals, set(street))
+    if path is None:
+        print(f"[travel] no path from {start} to {goals} -> driving straight there")
+        path = [start, goals[0]]
     corners = [b for a, b, c in zip(path, path[1:], path[2:])
                if b[0] - a[0] != c[0] - b[0] or b[1] - a[1] != c[1] - b[1]]
     for tile in [path[0]] + corners + [path[-1]]:
@@ -190,42 +265,27 @@ def phase1(s1, s2):
     entry, approach = tile, step(tile, (face + 180) % 360)
     print(f"street is at heading {face}, first tile {entry}")
 
-    # Map one tile at a time:
-    #   no bump + wall beside -> keep going          bump + wall beside -> turn away from it
-    #   no bump + no wall beside -> out of the street  bump + no wall beside -> turn toward it
-    h, street, exit_tile = face, [], None
-    enter(tile, h)
-    while len(street) < 15:
-        wall = us_cm() < WALL_CM
-        if enter(step(tile, h), h):
-            if not wall:
-                exit_tile = tile
-                break
-            street.append(tile)
-            tile = step(tile, h)
-            continue
-        street.append(tile)
-        h = (h - sensor_side if wall else h + sensor_side) % 360
-        if not enter(step(tile, h), h):
-            break                                  # dead end
-        tile = step(tile, h)
+    street, exit_tile = traverse()
+    if exit_tile is None:                          # dead end: already facing out, follow back
+        traverse()
     print(f"street {street}, exit {exit_tile}")
 
-    # Back out the way we came, then home the way we came.
-    for t in reversed(street):
-        go_to(*centre(t), follow=True)
-    go_to(mx, my)
-    go_to(*corner)
+    # Home, keeping away from the street.
+    travel([(0, 0), (-1, 0), (0, -1), (-1, -1)], keep_out(street, approach, exit_tile), street)
     go_to(0, 0)
     turn_to(0)
-    return street, approach, exit_tile
+    return street, approach, exit_tile, face
+
+
+def keep_out(street, approach, exit_tile):
+    """The street and every tile touching it (diagonals too), except the way in and out."""
+    blocked = {(t[0] + i, t[1] + j) for t in street for i in (-1, 0, 1) for j in (-1, 0, 1)}
+    return blocked - {approach, exit_tile}
 
 
 # ------------------------------------------------------------------ phase 2
-def phase2(street, approach, exit_tile, d1, d2):
-    # Keep away from the street: block the street and every tile touching it (diagonals too).
-    blocked = {(t[0] + i, t[1] + j) for t in street for i in (-1, 0, 1) for j in (-1, 0, 1)}
-    blocked -= {approach, exit_tile}
+def phase2(street, approach, exit_tile, face, d1, d2):
+    blocked = keep_out(street, approach, exit_tile)
 
     # Drop-off: the map tile next to d1-d2, and the heading pointing out of the map (to the bucket).
     i, j = min(d1[0], d2[0]), min(d1[1], d2[1])
@@ -237,14 +297,10 @@ def phase2(street, approach, exit_tile, d1, d2):
 
     # 1. to the entrance, then through the street with the conveyor on
     travel([approach], blocked, street)
+    turn_to(face)
     conveyor.set_dps(CONVEYOR_DPS)
-    path = [approach] + street + ([exit_tile] if exit_tile else [])
-    for a, b in zip(path, path[1:]):
-        h = [k for k, d in DIRS.items() if step(a, k) == b][0]
-        go_to(*spot(b, h), follow=True, speed=SWEEP_SPEED)
-    if not exit_tile:                              # dead end: come back out
-        for t in reversed(path[:-1]):
-            go_to(*centre(t), follow=True, speed=SWEEP_SPEED)
+    if traverse(SWEEP_SPEED)[1] is None:           # dead end: already facing out, come back
+        traverse(SWEEP_SPEED)
 
     # 2. to the drop-off, turn the back to the bucket, open the trapdoor, close it
     travel([drop], blocked, street)
@@ -269,9 +325,9 @@ if __name__ == "__main__":
     try:
         n = [int(v) for v in re.findall(r"-?\d+", " ".join(sys.argv[1:]) or input("s1 s2 d1 d2: "))]
         s1, s2, d1, d2 = [(n[k], n[k + 1]) for k in range(0, 8, 2)]
-        street, approach, exit_tile = phase1(s1, s2)
+        street, approach, exit_tile, face = phase1(s1, s2)
         input("Waiting for the facilitator. Press Enter to start phase 2...")
-        phase2(street, approach, exit_tile, d1, d2)
+        phase2(street, approach, exit_tile, face, d1, d2)
     except KeyboardInterrupt:
         pass
     finally:
