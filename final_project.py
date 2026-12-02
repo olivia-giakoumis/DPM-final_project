@@ -3,8 +3,9 @@ Snow removal robot. Run: python3 final_project.py 1,3 2,3 2,-1 3,-1   (s1 s2 d1 
 Start on (0, 0) facing +y with the trapdoor CLOSED.
 Heading: 0 = +y, 90 = +x (clockwise). Positions in cm. Tile (i, j) has its corner at (i, j).
 
-Phase 1: drive to the middle of s1-s2, arriving parallel to it. If the ultrasonic sees something,
-the street is on the ultrasonic's side, so turn that way; otherwise turn the other way.
+Phase 1: drive to the middle of s1-s2 (y first, then x). Vertical entrance: the street is straight
+ahead, drive in. Horizontal entrance: we are parallel to it; if the ultrasonic sees something, the
+street is on the ultrasonic's side, so turn that way; otherwise turn the other way.
 Map the street one tile at a time, then come back home.
 Phase 2 (after Enter): go around the street to the entrance, drive through it with the conveyor
 on, go to the drop-off, open the trapdoor over the bucket, come back home.
@@ -21,8 +22,8 @@ SWEEP_SPEED = 90      # driving speed while collecting snow (deg/s)
 TURN_SPEED = 60       # turning speed (deg/s)
 BACKOFF = 3.0         # cm to back up after a bump
 US_SIDE = +1          # ultrasonic on the right (+1) or left (-1)
-WALL_CM = 10          # ultrasonic below this = wall beside the robot
-STREET_CM = 100       # at the entrance: ultrasonic below this = the street is on that side
+WALL_CM = 20          # ultrasonic below this = wall beside the robot
+STREET_CM = 255       # at the entrance: ultrasonic below this = the street is on that side
 WALL_TARGET = 7      # ultrasonic reading when centred in the street (cm). MEASURE THIS
 KP = 8.0              # wall following (P-type): wheel dps difference per cm off WALL_TARGET
 MAX_DELTA = 60        # cap on that wheel speed difference (deg/s)
@@ -31,6 +32,8 @@ CONVEYOR_DPS = 200    # flip the sign if the belt runs backwards
 DOOR_DPS = 20        # trapdoor speed; flip the sign if it opens the wrong way
 DOOR_TIME = 12      # s to open (or close) the trapdoor
 
+OUTSIDE = 3           # tiles outside the map we may drive on to get around the street
+OFF_MAP_COST = 3      # extra cost per tile outside the map (only leave it when needed)
 PRINT_EVERY = 0.2     # s between sensor printouts while driving
 
 DIRS = {0: (0, 1), 90: (1, 0), 180: (0, -1), 270: (-1, 0)}
@@ -127,23 +130,27 @@ def wall_follow(speed=SPEED):
     (too far -> steer toward the wall, too close -> steer away). No wall in range -> straight.
     Returns ("bump" or "open", cm driven, tiles where the wall was beside us).
     "open" = drove OPEN_CM without seeing the wall and without a bump."""
-    x0, y0, lost_at, tiles = x, y, None, []
+    x0, y0, lost_at, tiles, gap = x, y, None, [], []     # gap = tiles driven since the wall was lost
     while True:
         driven = math.hypot(x - x0, y - y0)
         if touch.is_pressed():
             print(f"[bump] x={x:.1f} y={y:.1f} theta={theta:.1f}")
             stop()
             straight(-BACKOFF)
-            return "bump", driven, tiles
+            return "bump", driven, tiles + [t for t in gap if t not in tiles]   # still in the street
         d = us.get_cm()
         if d is not None and d < WALL_CM:
             delta = max(-MAX_DELTA, min(MAX_DELTA, US_SIDE * KP * (d - WALL_TARGET)))
             lost_at = None
+            tiles += [t for t in gap if t not in tiles]
+            gap = []
             if tile_of(x, y) not in tiles:
                 tiles.append(tile_of(x, y))
         else:
             delta = 0
             lost_at = driven if lost_at is None else lost_at
+            if tile_of(x, y) not in gap:
+                gap.append(tile_of(x, y))
             if driven - lost_at > OPEN_CM:
                 stop()
                 return "open", driven, tiles
@@ -201,6 +208,10 @@ def on_map(tile):
     return -1 <= tile[0] <= 7 and -1 <= tile[1] <= 3
 
 
+def reachable(tile):               # the map plus OUTSIDE tiles around it
+    return -1 - OUTSIDE <= tile[0] <= 7 + OUTSIDE and -1 - OUTSIDE <= tile[1] <= 3 + OUTSIDE
+
+
 def centre(tile):
     return ((tile[0] + 0.5) * TILE, (tile[1] + 0.5) * TILE)
 
@@ -223,9 +234,10 @@ def plan(start, goals, blocked):
             return path[::-1]
         for nh in DIRS:
             nt = step(tile, nh)
-            if on_map(nt) and nt not in blocked:
+            if reachable(nt) and nt not in blocked:
                 n += 1
                 extra = 0.01 / (cost + 1) if nh in (90, 270) else 0   # y before x
+                extra += 0 if on_map(nt) else OFF_MAP_COST
                 heapq.heappush(queue, (cost + 1 + (0.5 if h not in (None, nh) else 0) + extra,
                                        n, nt, nh, (tile, h)))
     return None
@@ -235,9 +247,6 @@ def travel(goals, blocked, street):
     """Drive through tile centres to the closest of goals, one go_to per straight line.
     If the safe path does not exist, only avoid the street itself."""
     start = (math.floor(x / TILE + 0.1), math.floor(y / TILE + 0.1))
-    if not on_map(start):                          # odometry says we are off the map: use the
-        start = (min(max(start[0], -1), 7), min(max(start[1], -1), 3))   # closest map tile
-        print(f"[travel] off the map at ({x:.0f}, {y:.0f}) -> starting from tile {start}")
     path = plan(start, goals, blocked) or plan(start, goals, set(street))
     if path is None:
         print(f"[travel] no path from {start} to {goals} -> driving straight there")
@@ -251,14 +260,16 @@ def travel(goals, blocked, street):
 # ------------------------------------------------------------------ phase 1
 def phase1(s1, s2):
     mx, my = (s1[0] + s2[0]) / 2 * TILE, (s1[1] + s2[1]) / 2 * TILE   # middle of the entrance
-    # Arrive at the middle of s1-s2 driving parallel to it, so the street is on our left or right.
-    corner = (0, my) if s1[1] == s2[1] else (mx, 0)
-    go_to(*corner)
-    go_to(mx, my)
-    # Something on the ultrasonic's side -> the street is there.
-    sensor_side = US_SIDE * 90
-    face = (theta + (sensor_side if us_cm() < STREET_CM else -sensor_side)) % 360
-    face = round(face / 90) * 90 % 360
+    # Go along y first, then x, to the middle of s1-s2.
+    go_to(0, my)
+    if mx != 0:
+        go_to(mx, my)
+    if s1[0] == s2[0] and mx != 0:
+        face = snap(theta)                         # vertical entrance: the street is straight ahead,
+    else:                                          # no turning here (the nose is inside the street)
+        # We are parallel to the entrance. Something on the ultrasonic's side -> the street is there.
+        sensor_side = US_SIDE * 90
+        face = snap(theta + (sensor_side if us_cm() < STREET_CM else -sensor_side))
     turn_to(face)
     tile = (math.floor((mx + DIRS[face][0] * TILE / 2) / TILE),
             math.floor((my + DIRS[face][1] * TILE / 2) / TILE))
@@ -270,7 +281,8 @@ def phase1(s1, s2):
         traverse()
     print(f"street {street}, exit {exit_tile}")
 
-    # Home, keeping away from the street.
+    street = [t for t in street if t != approach]  # the axle starts right on the entrance line
+    # Home from outside the street, keeping one tile away from it.
     travel([(0, 0), (-1, 0), (0, -1), (-1, -1)], keep_out(street, approach, exit_tile), street)
     go_to(0, 0)
     turn_to(0)
